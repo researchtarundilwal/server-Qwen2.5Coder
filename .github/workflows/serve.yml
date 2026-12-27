@@ -4,21 +4,30 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: serve-qwen
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   serve:
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    env:
+      OLLAMA_MODELS: /home/runner/.ollama/models
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Ollama
         run: curl -fsSL https://ollama.com/install.sh | sh
+
+      - name: Restore Ollama model cache
+        id: cache-model
+        uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/.ollama/models
+          key: ollama-qwen2.5-coder-7b
 
       - name: Start Ollama and pull model
         run: |
@@ -31,6 +40,13 @@ jobs:
           curl -sf http://127.0.0.1:11434/api/version
           echo
           ollama pull qwen2.5-coder:7b
+
+      - name: Save Ollama model cache
+        if: steps.cache-model.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /home/runner/.ollama/models
+          key: ollama-qwen2.5-coder-7b
 
       - name: Start auth proxy
         env:
@@ -81,6 +97,34 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           echo "BASE_URL=$URL/v1" > endpoint.txt
           echo "BASE_URL=$URL/v1"
+
+      - name: Publish endpoint pointer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$(mktemp -d)"
+          git init -q
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if git fetch -q --depth=1 origin live 2>/dev/null; then
+            git checkout -q -B live FETCH_HEAD
+          else
+            git checkout -q --orphan live
+          fi
+          cat > endpoint.json <<EOF
+          {
+            "base_url": "${LLM_BASE_URL}",
+            "model": "qwen2.5-coder:7b",
+            "updated_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+            "run_id": "${GITHUB_RUN_ID}"
+          }
+          EOF
+          git add endpoint.json
+          git commit -q -m "endpoint: ${LLM_BASE_URL}" || true
+          git push -q origin live
+          echo "Published endpoint.json to live branch"
 
       - name: Publish endpoint artifact
         uses: actions/upload-artifact@v4
