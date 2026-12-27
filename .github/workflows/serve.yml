@@ -1,0 +1,101 @@
+name: serve-qwen
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: serve-qwen
+  cancel-in-progress: true
+
+jobs:
+  serve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Ollama
+        run: curl -fsSL https://ollama.com/install.sh | sh
+
+      - name: Start Ollama and pull model
+        run: |
+          sudo systemctl stop ollama 2>/dev/null || true
+          nohup ollama serve > /tmp/ollama.log 2>&1 &
+          for i in $(seq 1 30); do
+            curl -sf http://127.0.0.1:11434/api/version >/dev/null && break
+            sleep 1
+          done
+          curl -sf http://127.0.0.1:11434/api/version
+          echo
+          ollama pull qwen2.5-coder:7b
+
+      - name: Start auth proxy
+        env:
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+        run: |
+          if [ -z "$LLM_API_KEY" ]; then
+            echo "::error::Repository secret LLM_API_KEY is not set"
+            exit 1
+          fi
+          nohup node server.mjs > /tmp/proxy.log 2>&1 &
+          for i in $(seq 1 15); do
+            curl -sf http://127.0.0.1:8080/health >/dev/null && break
+            sleep 1
+          done
+          curl -sf http://127.0.0.1:8080/health
+          echo
+
+      - name: Start Cloudflare Quick Tunnel
+        run: |
+          curl -fsSL -o cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x cloudflared
+          nohup ./cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8080 > /tmp/tunnel.log 2>&1 &
+          URL=""
+          for i in $(seq 1 30); do
+            URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/tunnel.log | head -n1 || true)
+            [ -n "$URL" ] && break
+            sleep 2
+          done
+          if [ -z "$URL" ]; then
+            cat /tmp/tunnel.log
+            echo "::error::Failed to get quick tunnel URL"
+            exit 1
+          fi
+          for i in $(seq 1 20); do
+            curl -sf --max-time 10 "$URL/health" >/dev/null && break
+            sleep 3
+          done
+          curl -sf --max-time 10 "$URL/health" >/dev/null
+          echo "LLM_BASE_URL=$URL/v1" >> "$GITHUB_ENV"
+          {
+            echo "### Qwen2.5-Coder endpoint"
+            echo '```'
+            echo "BASE_URL=$URL/v1"
+            echo "API_KEY=<LLM_API_KEY secret>"
+            echo "MODEL=qwen2.5-coder:7b"
+            echo '```'
+            echo "OpenAI-compatible, non-streaming only (stream:false), one request at a time."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "BASE_URL=$URL/v1" > endpoint.txt
+          echo "BASE_URL=$URL/v1"
+
+      - name: Publish endpoint artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: endpoint
+          path: endpoint.txt
+          retention-days: 1
+
+      - name: Keep alive (5h45m)
+        run: |
+          end=$((SECONDS + 20700))
+          while [ $SECONDS -lt $end ]; do
+            if ! curl -sf --max-time 15 "${LLM_BASE_URL%/v1}/health" >/dev/null; then
+              echo "::error::Tunnel health check failed"
+              exit 1
+            fi
+            sleep 300
+          done
